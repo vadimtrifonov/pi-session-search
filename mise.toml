@@ -1,0 +1,6 @@
+[tools]
+node = "26.15.1"
+"npm:@commitlint/cli" = "21.2.4"
+
+[hooks]
+postinstall = 'git config --local hook.commitlint.event commit-msg && git config --local hook.commitlint.command "mise exec -- commitlint --edit"'
