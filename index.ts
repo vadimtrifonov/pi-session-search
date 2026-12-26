@@ -96,16 +96,16 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: 'session_search', label: 'Session Search', namespace,
-    description: 'Excludes current session unless sessionId names it (environment variable PI_SESSION_ID). Without query or anyOf, lists sessions. since/until filter entry time, or last activity when listing.',
-    promptSnippet: 'Find past Pi sessions or matching excerpts.',
+    description: 'Searches all branches. Without query or anyOf, list sessions or give sessionId with kind or tool for excerpts, newest first. since/until filter entry time, or last activity when listing.',
+    promptSnippet: 'Find Pi sessions, search their contents or list recent messages.',
     promptGuidelines: ['Use session_search when needed information is missing from context but may be in past Pi sessions.'],
     parameters: Type.Object({
       query: Type.Optional(Type.String()),
       anyOf: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 12, description: 'Words mode only; query, if given, must also match.' })),
-      mode: Type.Optional(StringEnum(['words', 'literal'] as const, { description: 'words (default): every whole word and "quoted phrase" must match in one part. literal: case-sensitive substring, newest first.' })),
+      mode: Type.Optional(StringEnum(['words', 'literal'] as const, { description: 'words (default): whole words and "phrases" must all match one part. literal: case-sensitive substring, newest first.' })),
       cwd: Type.Optional(Type.String({ description: 'Exact directory match.' })),
       descendants: Type.Optional(Type.Boolean({ description: 'Include cwd subdirectories.' })),
-      sessionId: Type.Optional(Type.String()),
+      sessionId: Type.Optional(Type.String({ description: 'The current session (env PI_SESSION_ID) is excluded unless named here.' })),
       since: Type.Optional(Type.String({ description: 'ISO date/datetime; local unless offset given.' })),
       until: Type.Optional(Type.String({ description: 'Exclusive.' })),
       reasoning: Type.Optional(Type.Boolean({ description: 'Also search reasoning.' })),
@@ -128,11 +128,11 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: 'session_read', label: 'Session Read', namespace,
-    description: 'Reads one branch.',
+    description: 'Reads one branch; use latest without entryId to page back from the end.',
     promptSnippet: 'Read one session around a match, or browse its contents.',
     parameters: Type.Object({
       sessionId: Type.String(),
-      view: Type.Optional(StringEnum(['outline', 'passage', 'entry', 'conversation', 'turn'] as const, { description: 'conversation: user/assistant text only. turn: tool/shell activity in user turn containing entryId; omit part/offset.' })),
+      view: Type.Optional(StringEnum(['outline', 'passage', 'entry', 'conversation', 'latest', 'turn'] as const, { description: 'conversation, latest: user/assistant text. turn: tool/shell activity in user turn containing entryId; omit part/offset.' })),
       entryId: Type.Optional(Type.String()),
       part: Type.Optional(Type.String()),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -149,7 +149,7 @@ export default function (pi: ExtensionAPI) {
       }
       const result = await service(ctx).read(params, signal) as Static<typeof ReadOutput>;
       const text = `session ${result.sessionId} · branch end ${result.branchEnd} · view ${result.view}\nSource: ${result.sessionFile}\n`
-        + result.text + (result.next ? `\nContinue: ${JSON.stringify({ sessionId: result.sessionId, cursor: result.next })}` : '');
+        + result.text + (result.next ? `\n${result.view === 'latest' ? 'Earlier' : 'Continue'}: ${JSON.stringify({ sessionId: result.sessionId, cursor: result.next })}` : '');
       return { content: [{ type: 'text', text }], structuredContent: result, details: undefined };
     }
   });

@@ -251,6 +251,36 @@ test('ranked sections truncate independently at fifty hits', async t=>{
   assert.deepEqual(index.search({query:'needle substantive'}).conversation.hits.map(h=>h.entryId),['e50']); // narrowing reaches the truncated hit
 });
 
+test('within one session, kind or tool lists recent parts by entry time, then file order', async t => {
+  const { root, index } = setup(t);
+  const since = '2026-01-02T10:00:00Z', until = '2026-01-03T10:00:00Z';
+  const prompt = { ...message('z', null, 'original request', 'user'), timestamp: since };
+  writeFileSync(join(root, 'a.jsonl'), jsonl([
+    header('a'), prompt,
+    { ...message('new', 'z', 'latest request', 'user'), timestamp: '2026-01-03T09:00:00Z' },
+    { ...message('a', 'z', 'other branch', 'user'), timestamp: since },
+    { ...message('reply', 'a', 'reply'), timestamp: since },
+    { ...message('excluded', 'reply', 'outside range', 'user'), timestamp: until },
+    { type: 'message', id: 'shell', parentId: 'excluded', timestamp: until,
+      message: { role: 'bashExecution', command: 'pwd', output: '/project' } }
+  ]));
+  writeFileSync(join(root, 'b.jsonl'), jsonl([header('b'), prompt]));
+  await index.sync(root);
+
+  const options = { session: 'a', kind: 'user', since, until };
+  const page = index.search({ ...options, limit: 2 });
+  assert.deepEqual(page.conversation.hits.map(h => h.entryId), ['new', 'a']);
+  assert.equal(page.conversation.more, true);
+  assert.deepEqual(page.tools, { hits: [], more: false });
+  const all = index.search({ ...options, query: ' ' }).conversation;
+  assert.deepEqual(all.hits.map(h => h.excerpt), ['latest request', 'other branch', 'original request']);
+  assert.ok(all.hits.every(h => h.sessionId === 'a' && h.copies === 1 && h.offset === 0));
+  assert.equal(all.more, false);
+  assert.deepEqual(index.search({ ...options, cwd: '/elsewhere' }).conversation.hits, []);
+  assert.deepEqual(index.search({ session: 'a', tool: 'shell' }).tools.hits.map(h => h.excerpt), ['/project', 'pwd']);
+  assert.deepEqual(index.search({ session: 'a' }).sessions.map(s => s.sessionId), ['a']);
+});
+
 test('browse listing uses a total order', async t=>{
   const {root,index}=setup(t);
   for(let i=6;i>=0;i--){

@@ -221,21 +221,22 @@ export class HistoryIndex {
   }
 
   search(options = {}) {
+    // Keep both sections, hit owners and copy counts consistent under a concurrent sync.
     this.db.exec('BEGIN');
     try {
+      const start = performance.now();
       const result = this.#search(options);
+      const ms = +(performance.now() - start).toFixed(1);
       this.db.exec('COMMIT');
-      return result;
+      return {...result, ms};
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
 
   #search(options) {
-    const start = performance.now();
     const limit = options.limit ?? 5;
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('limit must be 1..50 per section');
     const scope = occurrenceScope(options);
     if (options.session && !this.db.prepare('SELECT 1 FROM session WHERE id=?').get(options.session)) throw new Error(`Session ${options.session} is not indexed.`);
-    // Search dates refer to the evidence; browsing dates refer to a session's last activity.
     const mode = options.mode ?? 'words';
     if (mode !== 'words' && mode !== 'literal') throw new Error('mode must be words or literal');
     const literal = mode === 'literal';
@@ -248,31 +249,33 @@ export class HistoryIndex {
       }
       clauses.push('(' + options.anyOf.map(q => '(' + ftsQuery(q) + ')').join(' OR ') + ')');
     }
-    const query = clauses.length ? clauses.join(' AND ') : null;
-    const hasQuery = query !== null, tool = options.tool ?? null, kind = options.kind;
+    const query = clauses.join(' AND ');
+    const {tool = null, kind} = options;
     if (kind !== undefined && !['user', 'assistant', 'summary', 'custom', 'tool_call', 'tool_result', 'shell'].includes(kind)) {
       throw new Error('kind must be user, assistant, summary, custom, tool_call, tool_result, or shell');
     }
-    if (!hasQuery && literal) throw new Error('literal mode requires a nonblank query');
-    if (!hasQuery && (tool !== null || options.reasoning || kind !== undefined)) throw new Error('tool, kind and reasoning:true require a nonblank query or anyOf. To read a session, use session_read; to list sessions, omit them.');
-    const dateColumn = hasQuery ? 'd.timestamp' : 's.updated';
-    const dateSql = [], dateArgs = [];
-    if (options.since) { dateSql.push(`${dateColumn}>=?`); dateArgs.push(bound(options.since)); }
-    if (options.until) { dateSql.push(`${dateColumn}<?`); dateArgs.push(bound(options.until)); }
-    // Both sections, hit owners and copy counts come from one read transaction, consistent under a concurrent sync.
-    if (!hasQuery) {
-      const filter = [scope.sql, ...dateSql].join(' AND ');
-      const rows = this.db.prepare(`SELECT s.id sessionId,s.path sessionFile,s.cwd,s.name,s.started,s.updated FROM session s WHERE ${filter} ORDER BY s.updated DESC,s.id LIMIT ?`).all(...scope.args, ...dateArgs, limit + 1);
-      return {sessions: rows.slice(0, limit).map(r => ({...r, started: localTime(r.started), updated: localTime(r.updated)})), more: rows.length > limit, ms: +(performance.now() - start).toFixed(1)};
+    if (!query && literal) throw new Error('literal mode requires a nonblank query');
+    if (!query && options.reasoning) throw new Error('reasoning:true requires a query or anyOf');
+    const listing = !query && tool === null && kind === undefined;
+    const dateColumn = listing ? 's.updated' : 'd.timestamp';
+    const filters = [], args = [];
+    if (options.since) { filters.push(`${dateColumn}>=?`); args.push(bound(options.since)); }
+    if (options.until) { filters.push(`${dateColumn}<?`); args.push(bound(options.until)); }
+    if (listing) {
+      const filter = [scope.sql, ...filters].join(' AND ');
+      const rows = this.db.prepare(`SELECT s.id sessionId,s.path sessionFile,s.cwd,s.name,s.started,s.updated FROM session s WHERE ${filter} ORDER BY s.updated DESC,s.id LIMIT ?`).all(...scope.args, ...args, limit + 1);
+      return {sessions: rows.slice(0, limit).map(r => ({...r, started: localTime(r.started), updated: localTime(r.updated)})), more: rows.length > limit};
+    }
+    if (!options.reasoning) filters.push("d.kind<>'reasoning'");
+    if (tool !== null) { filters.push('d.tool=?'); args.push(tool); }
+    if (kind !== undefined) { filters.push('d.kind=?'); args.push(kind); }
+    if (!query) {
+      if (!options.session) throw new Error('tool and kind require a nonblank query, anyOf or a sessionId');
+      return this.#recentExcerpts(scope, filters, args, kind, limit);
     }
     const results = {};
     const scopedLiteral = literal && !!options.session;
     for (const table of ['conversation', 'tool_io']) {
-      const filters = [...dateSql];
-      if (!options.reasoning) filters.push("d.kind<>'reasoning'");
-      if (tool !== null) filters.push('d.tool=?');
-      if (kind !== undefined) filters.push('d.kind=?');
-      const args = [query, ...dateArgs, ...(tool !== null ? [tool] : []), ...(kind === undefined ? [] : [kind]), ...scope.args];
       // A single session gives a bounded document set; scan text only for those documents.
       // Otherwise literal scans start from text, avoiding archive-wide random rowid lookups.
       const from = scopedLiteral ? `doc d CROSS JOIN ${table} f ON f.rowid=d.id`
@@ -286,7 +289,7 @@ export class HistoryIndex {
         WHERE ${literal ? 'instr(f.text,?)>0' : `f.${table} MATCH ?`} ${filters.length ? 'AND ' + filters.join(' AND ') : ''}
           AND ${inScope}
         ORDER BY ${literal ? 'd.timestamp DESC,' : 'f.rank,'}d.key LIMIT ?
-      `).all(...args, limit + 1);
+      `).all(query, ...args, ...scope.args, limit + 1);
       // Load complete text/snippets only for the displayed page.
       const preview = this.db.prepare(literal ? `SELECT text source FROM ${table} WHERE rowid=?` : `SELECT text source,
         snippet(${table},0,'[',']','…',32) excerpt, snippet(${table},0,'','',char(1),32) plain
@@ -309,7 +312,24 @@ export class HistoryIndex {
         more: rows.length > limit
       };
     }
-    return {...results, ms: +(performance.now() - start).toFixed(1)};
+    return results;
+  }
+
+  #recentExcerpts(scope, filters, args, kind, limit) {
+    // One session, one section. For equal timestamps use file order, not shared document IDs.
+    const tools = kind === undefined || isToolPart(kind);
+    const rows = this.db.prepare(`
+      SELECT d.id,d.kind,d.tool,d.timestamp,s.id sessionId,s.path sessionFile,s.cwd,s.name,o.entry entryId,o.part
+      FROM occurrence o JOIN session s ON s.id=o.session JOIN doc d ON d.id=o.doc
+      WHERE ${scope.sql} AND ${filters.join(' AND ')}
+      ORDER BY d.timestamp DESC,o.rowid DESC LIMIT ?
+    `).all(...scope.args, ...args, limit + 1);
+    const preview = this.db.prepare(`SELECT text FROM ${tools ? 'tool_io' : 'conversation'} WHERE rowid=?`);
+    const hits = rows.slice(0, limit).map(({id, ...row}) => ({
+      ...row, timestamp: localTime(row.timestamp), copies: 1, ...sourcePreview(preview.get(BigInt(id)).text, 0)
+    }));
+    const section = {hits, more: rows.length > limit}, empty = {hits: [], more: false};
+    return {conversation: tools ? empty : section, tools: tools ? section : empty};
   }
 }
 

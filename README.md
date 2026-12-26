@@ -26,7 +26,7 @@ Pi's system prompt includes a guideline to use the extension's search and read t
 ### `session_search`
 
 Searches past sessions by keywords and phrases, or by exact text such as an identifier or a path.
-It can also list recent sessions.
+It can also list recent sessions or show a session’s latest activity.
 
 Across every branch of a session, it can search:
 
@@ -66,7 +66,7 @@ Opens a search hit or a session in one of these views:
 - the discussion around a hit
 - a whole message or tool output
 - a list of the tool calls and results in one turn
-- just your messages and the agent's replies
+- your messages and the agent's replies on one branch, starting at either end
 - an outline of the session
 
 Opening the assistant's reply from the results above returns:

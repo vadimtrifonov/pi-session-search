@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { isToolPart, localTime, sourceParts } from './content.mjs';
 import { readLines } from './jsonl.mjs';
 
-const VIEWS = new Set(['outline', 'passage', 'entry', 'conversation', 'turn']);
+const VIEWS = new Set(['outline', 'passage', 'entry', 'conversation', 'latest', 'turn']);
 const MIN_CHARS = 2000; // leave room for orientation and the focused passage
 const CLIP = 600; // characters shown of tool I/O, summaries and custom messages away from the focus
 const FULL = new Set(['user', 'assistant']);
@@ -156,6 +156,7 @@ export async function readSession(file, { entryId, part, offset = 0, branchEnd, 
   if (!VIEWS.has(view)) fail('unknown read view');
   if (['entry', 'turn', 'passage'].includes(view) && !entryId) fail(`${view} view requires entryId`);
   if (view === 'turn' && !cursor && (part !== undefined || offset !== 0)) fail('turn view accepts an entryId, not a part or offset');
+  if (view === 'latest' && !cursor && entryId) fail('latest view ends at branchEnd, not entryId');
   branchEnd ??= entryId ? newestUnder(s, entryId) : s.entries.at(-1)?.id ?? fail('session has no entries');
   const path = ancestry(s, branchEnd);
   if (entryId && !path.some(e => e.id === entryId)) fail(`entry ${entryId} is not on the branch ending at ${branchEnd}`);
@@ -168,30 +169,41 @@ export async function readSession(file, { entryId, part, offset = 0, branchEnd, 
     page = turnInventory(path, units, { anchor: anchor ?? entryId, entryId, part, hash, resumed: !!cursor }, maxChars,
       (u, anchor, hash) => encodeCursor({ view, session, branchEnd, entryId: u.id, part: u.part, offset: 0, anchor, hash }));
   } else {
-    if (view === 'conversation') {
-      const selected = units.filter(u => u.id === entryId && (part === undefined ? u.kind !== 'reasoning' : u.part === part));
-      if (selected.length && !selected.some(u => FULL.has(u.kind))) {
+    const backwards = view === 'latest';
+    if (view === 'conversation' || backwards) {
+      const selected = entryId && units.filter(u => u.id === entryId && (part === undefined ? u.kind !== 'reasoning' : u.part === part));
+      if (selected?.length && !selected.some(u => FULL.has(u.kind))) {
         const target = part === undefined ? `entry ${entryId}` : `part ${part} of entry ${entryId}`;
         fail(`${target} is excluded from conversation view, which only shows user and assistant text. Use view:"entry" to read it.`);
       }
       units = units.filter(u => FULL.has(u.kind));
-      entryId ??= units[0]?.id;
-      if (!entryId) return { sessionId: session, branchEnd, view, text: 'No user or assistant text on this branch.\n', spans: [] };
+      if (!entryId && !units.length) return { sessionId: session, branchEnd, view, text: 'No user or assistant text on this branch.\n', spans: [] };
     }
-    page = passage(units, { entryId, part, offset, hash }, maxChars, cursorAt, view !== 'passage');
+    const position = entryId ? locate(units, { view, entryId, part, offset, hash })
+      : backwards ? { at: units.length - 1, offset: units.at(-1).text.length } : { at: 0, offset: 0 };
+    page = backwards ? latest(units, position, maxChars, cursorAt)
+      : passage(units, position, maxChars, cursorAt, view !== 'passage');
   }
   return { sessionId: session, branchEnd, view, ...page };
 }
 
-function passage(units, { entryId, part, offset, hash }, max, cursorAt, focused = false) {
+function locate(units, { view, entryId, part, offset, hash }) {
   const resumed = hash !== undefined;
   let at = units.findIndex(u => u.id === entryId && (part === undefined ? u.kind !== 'reasoning' : u.part === part));
-  if (at < 0 && part === undefined && !focused) at = units.findIndex(u => u.id === entryId);
-  if (at < 0) fail(part === undefined ? `entry ${entryId} has no readable text` : `entry ${entryId} has no part ${part}`);
+  if (at < 0 && part === undefined && view === 'passage') at = units.findIndex(u => u.id === entryId);
+  if (at < 0) {
+    if (part !== undefined) fail(`entry ${entryId} has no part ${part}`);
+    fail(`entry ${entryId} has no readable text. For recent messages use view:"latest", branchEnd:"${entryId}" instead of entryId.`);
+  }
   const focus = units[at];
   if (resumed && digest(focus.text) !== hash) fail(`entry ${entryId} changed since the cursor was issued`);
   if (!Number.isInteger(offset) || offset < 0) fail('offset must be a non-negative integer');
   if (offset > focus.text.length) fail(`offset ${offset} is beyond the ${focus.text.length} characters of ${focus.part}`);
+  return { at, offset, resumed };
+}
+
+function passage(units, { at, offset, resumed }, max, cursorAt, focused) {
+  const focus = units[at];
   const prefix = { text: '', spans: [] };
   const add = (page, u, t, from, to) => { page.text += t; page.spans.push({ entryId: u.id, part: u.part, kind: u.kind, from, to }); };
 
@@ -273,6 +285,29 @@ function passage(units, { entryId, part, offset, hash }, max, cursorAt, focused 
         page.spans.at(-1).preview = true;
       }
     }
+  }
+  return page;
+}
+
+// Pages move backwards; text within a page stays in conversation order.
+// The cursor's offset is the exclusive end of the unread prefix.
+function latest(units, { at, offset }, max, cursorAt) {
+  const page = { text: '', spans: [] };
+  for (let i = at; i >= 0; i--) {
+    const u = units[i], to = i === at ? offset : u.text.length;
+    const suffix = to < u.text.length ? '\n… [continues on newer page]\n' : '\n';
+    const room = max - page.text.length - suffix.length;
+    let from = 0;
+    if (head(u, 0, true).length + to > room) {
+      const take = room - head(u, to, true).length;
+      if (page.spans.length && take < 500) return { ...page, next: cursorAt(u, to, u.text) };
+      if (take < 2) fail('maxChars is too small for the message header');
+      from = to - take;
+      if (u.text.codePointAt(from - 1) > 0xffff) from++; // leave the whole surrogate pair on the earlier page
+    }
+    page.text = head(u, from, true) + u.text.slice(from, to) + suffix + page.text;
+    page.spans.unshift({ entryId: u.id, part: u.part, kind: u.kind, from, to });
+    if (from) return { ...page, next: cursorAt(u, from, u.text) };
   }
   return page;
 }

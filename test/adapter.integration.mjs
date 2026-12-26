@@ -102,6 +102,18 @@ test('Pi loader: schemas, rendered results, archive scope and no-UI lifecycle', 
   assert.equal(unsaved.structuredContent.conversation.hits.length, 1);
   const own = await call('session_search', { query: 'archive needle', sessionId: 'self' });
   assert.equal(own.structuredContent.conversation.hits[0].sessionId, 'self');
+  const recent = await call('session_search', { sessionId: 'self', kind: 'assistant', limit: 1 });
+  const hit = recent.structuredContent.conversation.hits[0];
+  assert.equal(hit.sessionId, 'self');
+  assert.equal(hit.offset, 0);
+  assert.equal(hit.excerptTruncated, true);
+  assert.match(recent.content[0].text, /archive needle 0:/);
+  const latest = await call('session_read', { sessionId: 'other', view: 'latest', maxChars: 2000 });
+  assert.match(latest.content[0].text, /archive needle 50:/);
+  assert.match(latest.content[0].text, /Earlier: /);
+  const earlier = await call('session_read', { sessionId: 'other', cursor: latest.structuredContent.next });
+  assert.equal(earlier.structuredContent.view, 'latest');
+  assert.doesNotMatch(earlier.content[0].text, /archive needle 50:/);
   const typed = await call('session_search', { query: 'archive', kind: 'tool_call' });
   assert.deepEqual(typed.structuredContent.conversation.hits, []);
   assert.ok(typed.structuredContent.tools.hits.length > 0);

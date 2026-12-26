@@ -80,6 +80,42 @@ test('conversation is an explicit branch-aware projection with resumable text', 
   await assert.rejects(() => readSession(file, { view: 'conversation', entryId: 'first-result' }), /excluded from conversation view.*Use view:"entry"/);
 });
 
+test('latest pages backwards from a textless branch end, preserving conversation order and the cursor boundary', async t => {
+  const long = '🛰️'.repeat(1600);
+  const source = [...records,
+    message('reply', 'late', 'assistant', [text('first part'), text(long), text('decision')]),
+    { type: 'session_info', id: 'label', parentId: 'reply', name: 'Review', timestamp: records[0].timestamp }
+  ];
+  const { file, save } = setup(t, source);
+  await assert.rejects(() => readSession(file, { entryId: 'label' }), /view:"latest", branchEnd:"label"/);
+  const first = await readSession(file, { view: 'latest', maxChars: 2000 });
+  assert.equal(first.branchEnd, 'label');
+  assert.match(first.text, /decision\n$/);
+  assert.ok(first.next);
+  save([...source, message('new', 'label', 'user', [text('later question')])]);
+  let page = first, end = long.length;
+  do {
+    assert.equal(page.branchEnd, 'label');
+    assert.ok(page.text.length <= 2000 && page.text.isWellFormed());
+    assert.doesNotMatch(page.text, /UNRELATED|LATER|PRIVATE REASONING|later question/);
+    const span = page.spans.find(s => s.entryId === 'reply' && s.part === '/message/content/1/text');
+    if (span) {
+      assert.equal(span.to, end);
+      end = span.from;
+    }
+    if (!page.next) break;
+    page = await readSession(file, { cursor: page.next, maxChars: 2000 });
+  } while (true);
+  assert.equal(end, 0);
+  assert.match(page.text, /Check the alleged fix.*The fix is verified.*first part/s);
+  const other = await readSession(file, { view: 'latest', branchEnd: 'other-branch' });
+  assert.match(other.text, /UNRELATED/);
+  assert.doesNotMatch(other.text, /decision/);
+  source.at(-2).message.content[1] = text('changed');
+  save(source);
+  await assert.rejects(() => readSession(file, { cursor: first.next }), /changed since/);
+});
+
 test('excluded conversation anchors direct readers to entry view without changing the projection', async t => {
   const source = [...records,
     { type: 'compaction', id: 'compact', parentId: 'late', summary: 'COMPACTION evidence', timestamp: '2026-10-01T12:00:00Z' },
